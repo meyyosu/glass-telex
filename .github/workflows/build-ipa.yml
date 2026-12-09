@@ -16,8 +16,15 @@ permissions:
 
 jobs:
   ipa:
+    name: Build IPA for iOS/iPadOS ${{ matrix.minimum-os }}+
     runs-on: ${{ inputs.runner }}
     timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        minimum-os: ['16.0', '26.0']
+    env:
+      MINIMUM_OS: ${{ matrix.minimum-os }}
     steps:
       - name: Check out project
         uses: actions/checkout@v7
@@ -49,10 +56,12 @@ jobs:
           build="$RUNNER_TEMP/glasstelex-build"
           staging="$RUNNER_TEMP/glasstelex-staging"
           output="$GITHUB_WORKSPACE/ipa-output"
+          ipa="$output/GlassTelex-iOS-${MINIMUM_OS}-unsigned.ipa"
           xcodebuild -version
           xcodebuild build -project GlassTelex.xcodeproj -scheme GlassTelex \
             -configuration Release -destination 'generic/platform=iOS' \
-            -derivedDataPath "$build" CODE_SIGNING_ALLOWED=NO
+            -derivedDataPath "$build" IPHONEOS_DEPLOYMENT_TARGET="$MINIMUM_OS" \
+            CODE_SIGNING_ALLOWED=NO
           app="$build/Build/Products/Release-iphoneos/GlassTelex.app"
           keyboard="$app/PlugIns/GlassTelexKeyboard.appex"
           test -x "$app/GlassTelex"
@@ -60,15 +69,28 @@ jobs:
           test -s "$keyboard/Telex.js"
           test -s "$keyboard/vi.tsv"
           test -s "$keyboard/en.tsv"
+          for bundle in "$app" "$keyboard"; do
+            actual_os="$(plutil -extract MinimumOSVersion raw -o - "$bundle/Info.plist")"
+            if [[ "$actual_os" != "$MINIMUM_OS" ]]; then
+              echo "$(basename "$bundle"): expected MinimumOSVersion $MINIMUM_OS, got $actual_os" >&2
+              exit 1
+            fi
+          done
           mkdir -p "$staging/Payload" "$output"
-          ditto "$app" "$staging/Payload/GlassTelex.app"
-          ditto -c -k --keepParent "$staging/Payload" "$output/GlassTelex-unsigned.ipa"
-          unzip -t "$output/GlassTelex-unsigned.ipa"
+          staged_app="$staging/Payload/GlassTelex.app"
+          ditto "$app" "$staged_app"
+          # The linker may add an ad hoc signature even when Xcode signing is disabled.
+          for executable in "$staged_app/GlassTelex" "$staged_app/PlugIns/GlassTelexKeyboard.appex/GlassTelexKeyboard"; do
+            if codesign --display "$executable" 2>/dev/null; then
+              codesign --remove-signature "$executable"
+            fi
+          done
+          ditto -c -k --keepParent "$staging/Payload" "$ipa"
+          unzip -t "$ipa"
 
       - name: Upload unsigned IPA
         uses: actions/upload-artifact@v7
         with:
-          name: GlassTelex-unsigned
-          path: ipa-output/GlassTelex-unsigned.ipa
+          path: ipa-output/GlassTelex-iOS-${{ matrix.minimum-os }}-unsigned.ipa
           if-no-files-found: error
-          compression-level: 0
+          archive: false
