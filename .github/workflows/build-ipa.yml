@@ -69,13 +69,6 @@ jobs:
           test -s "$keyboard/Telex.js"
           test -s "$keyboard/vi.tsv"
           test -s "$keyboard/en.tsv"
-          for bundle in "$app" "$keyboard"; do
-            actual_os="$(plutil -extract MinimumOSVersion raw -o - "$bundle/Info.plist")"
-            if [[ "$actual_os" != "$MINIMUM_OS" ]]; then
-              echo "$(basename "$bundle"): expected MinimumOSVersion $MINIMUM_OS, got $actual_os" >&2
-              exit 1
-            fi
-          done
           mkdir -p "$staging/Payload" "$output"
           staged_app="$staging/Payload/GlassTelex.app"
           ditto "$app" "$staged_app"
@@ -85,8 +78,35 @@ jobs:
               codesign --remove-signature "$executable"
             fi
           done
-          ditto -c -k --keepParent "$staging/Payload" "$ipa"
-          unzip -t "$ipa"
+          (cd "$staging" && /usr/bin/zip -q -r -X -y "$ipa" Payload)
+
+      - name: Verify packaged IPA
+        shell: bash
+        run: |
+          python3 - "ipa-output/GlassTelex-iOS-${MINIMUM_OS}-unsigned.ipa" "$MINIMUM_OS" <<'PY'
+          import plistlib
+          import sys
+          from zipfile import ZipFile
+
+          ipa_path, minimum_os = sys.argv[1:]
+          app = "Payload/GlassTelex.app"
+          keyboard = f"{app}/PlugIns/GlassTelexKeyboard.appex"
+          with ZipFile(ipa_path) as ipa:
+              if bad_entry := ipa.testzip():
+                  sys.exit(f"Invalid ZIP entry: {bad_entry}")
+              for bundle in (app, keyboard):
+                  plist_path = f"{bundle}/Info.plist"
+                  try:
+                      info = plistlib.loads(ipa.read(plist_path))
+                  except (KeyError, plistlib.InvalidFileException) as error:
+                      sys.exit(f"Cannot read {plist_path}: {error}")
+                  actual_os = info.get("MinimumOSVersion")
+                  if actual_os != minimum_os:
+                      sys.exit(f"{plist_path}: expected MinimumOSVersion {minimum_os}, got {actual_os}")
+                  executable = f"{bundle}/{info['CFBundleExecutable']}"
+                  if executable not in ipa.namelist():
+                      sys.exit(f"Missing executable: {executable}")
+          PY
 
       - name: Upload unsigned IPA
         uses: actions/upload-artifact@v7
